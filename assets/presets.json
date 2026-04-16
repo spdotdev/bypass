@@ -1,0 +1,56 @@
+{
+  "cs2": {
+    "name": "CS2 / CSGO",
+    "description": "Tuned for CS2's audio engine. Boosts the characteristic shoe-on-concrete 'click' and floor resonance.",
+    "nodes": [
+      { "freq": 80,   "gain": -10, "q": 0.7, "type": "peak" },
+      { "freq": 300,  "gain": -4,  "q": 1.2, "type": "peak" },
+      { "freq": 1800, "gain": 6,   "q": 1.4, "type": "peak" },
+      { "freq": 5000, "gain": 7,   "q": 1.6, "type": "peak" },
+      { "freq": 9000, "gain": 4,   "q": 1.2, "type": "peak" }
+    ]
+  },
+  "valorant": {
+    "name": "Valorant",
+    "description": "Valorant footsteps are prominent in the 1.5–4 kHz range. This profile boosts that band while taming the HRTF reverb buildup.",
+    "nodes": [
+      { "freq": 100,  "gain": -9,  "q": 0.8, "type": "peak" },
+      { "freq": 500,  "gain": 3,   "q": 1.0, "type": "peak" },
+      { "freq": 2000, "gain": 8,   "q": 1.2, "type": "peak" },
+      { "freq": 4000, "gain": 6,   "q": 1.4, "type": "peak" },
+      { "freq": 7000, "gain": 3,   "q": 1.2, "type": "peak" }
+    ]
+  },
+  "warzone": {
+    "name": "Warzone / COD",
+    "description": "Warzone has a dense low-end mix. Aggressive bass cut with mid/upper boost to surface footstep transients from the noise floor.",
+    "nodes": [
+      { "freq": 60,   "gain": -12, "q": 0.7, "type": "peak" },
+      { "freq": 200,  "gain": -6,  "q": 1.0, "type": "peak" },
+      { "freq": 1200, "gain": 5,   "q": 1.2, "type": "peak" },
+      { "freq": 3500, "gain": 8,   "q": 1.4, "type": "peak" },
+      { "freq": 8000, "gain": 5,   "q": 1.2, "type": "peak" }
+    ]
+  },
+  "apex_legends": {
+    "name": "Apex Legends",
+    "description": "Apex's audio is relatively clean. Moderate boosts at the crunch and click bands.",
+    "nodes": [
+      { "freq": 150,  "gain": -5,  "q": 0.9, "type": "peak" },
+      { "freq": 2200, "gain": 6,   "q": 1.4, "type": "peak" },
+      { "freq": 6000, "gain": 5,   "q": 1.4, "type": "peak" }
+    ]
+  },
+  "battlefield_6": {
+    "name": "Battlefield 6",
+    "description": "Battlefield's dense environmental mix (explosions, wind, vehicles) buries footsteps in the low-mid range. This profile heavily cuts the low end and reverb buildup while boosting the 2–6 kHz band where infantry footsteps and gear sounds sit.",
+    "nodes": [
+      { "freq": 80,   "gain": -10, "q": 0.7, "type": "peak" },
+      { "freq": 250,  "gain": -7,  "q": 1.0, "type": "peak" },
+      { "freq": 900,  "gain": 4,   "q": 1.2, "type": "peak" },
+      { "freq": 2500, "gain": 8,   "q": 1.4, "type": "peak" },
+      { "freq": 5000, "gain": 6,   "q": 1.4, "type": "peak" },
+      { "freq": 9000, "gain": 3,   "q": 1.2, "type": "peak" }
+    ]
+  }
+}
