@@ -32,6 +32,59 @@ def preset_to_nodes(preset: dict) -> list[EQNode]:
     ]
 
 
+def get_fft_peak_summary(
+    audio: np.ndarray,
+    sample_rate: int,
+    n_peaks: int = 8,
+) -> str:
+    """
+    Run FFT and return a human-readable peak summary for an LLM prompt.
+
+    dB values are normalised relative to the loudest peak (0 dB = loudest),
+    so the LLM has a meaningful frame of reference regardless of file level.
+    A qualitative label (dominant / strong / moderate / weak) is added so
+    smaller models can reason about the data without needing to parse numbers.
+    """
+    spectrum = np.abs(np.fft.rfft(audio, n=len(audio)))
+    freqs = np.fft.rfftfreq(len(audio), d=1.0 / sample_rate)
+
+    mask = (freqs >= 90) & (freqs <= 16000)
+    masked = spectrum.copy()
+    masked[~mask] = 0.0
+
+    with np.errstate(divide="ignore"):
+        db = 20 * np.log10(np.maximum(masked, 1e-10))
+
+    peak_db = db.max()
+
+    used = np.zeros(len(db), dtype=bool)
+    peaks: list[tuple[float, float]] = []
+    for _ in range(n_peaks):
+        idx = int(np.argmax(db * ~used))
+        if db[idx] < peak_db - 60:
+            break
+        rel = db[idx] - peak_db  # 0 dB = loudest peak
+        peaks.append((float(freqs[idx]), rel))
+        lo = max(0, idx - 100)
+        hi = min(len(db), idx + 100)
+        used[lo:hi] = True
+
+    def _label(rel_db: float) -> str:
+        if rel_db > -3:
+            return "dominant"
+        if rel_db > -10:
+            return "strong"
+        if rel_db > -20:
+            return "moderate"
+        return "weak"
+
+    lines = [
+        f"  {freq:.0f} Hz  ({_label(rel):8s})  {rel:+.1f} dB relative to loudest peak"
+        for freq, rel in peaks
+    ]
+    return "\n".join(lines) if lines else "  No significant peaks detected."
+
+
 def analyze_fft_peaks(
     audio: np.ndarray,
     sample_rate: int,

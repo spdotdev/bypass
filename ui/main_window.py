@@ -20,7 +20,7 @@ import queue
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
@@ -30,16 +30,18 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QSlider,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from core.analyzer import analyze_fft_peaks, load_presets, preset_to_nodes
+from core.analyzer import analyze_fft_peaks, get_fft_peak_summary, load_presets, preset_to_nodes
 from core.audio_extractor import AudioPlayer, extract_audio
 from core.dsp_engine import DSPEngine
 from core.exporter import export_apo, export_easyeffects
@@ -49,6 +51,44 @@ from .spectrum_graph import SpectrumGraph
 from .waveform_timeline import WaveformTimeline
 
 ASSETS_DIR = Path(__file__).parent.parent / "assets"
+
+
+class _ImportWorker(QThread):
+    """Background thread that loads audio so the UI stays responsive."""
+
+    finished = Signal(object, int)  # np.ndarray, sample_rate
+    error = Signal(str)
+
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self._path = path
+
+    def run(self) -> None:
+        try:
+            audio, sr = extract_audio(self._path)
+            self.finished.emit(audio, sr)
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class _AIWorker(QThread):
+    """Background thread that calls the LLM and emits the resulting EQ nodes."""
+
+    finished = Signal(list, object)  # list[EQNode], AIEngine (for debug info)
+    error = Signal(str, object)      # message, AIEngine (for debug info)
+
+    def __init__(self, engine, game_name: str, peak_summary: str) -> None:
+        super().__init__()
+        self._engine = engine
+        self._game_name = game_name
+        self._peak_summary = peak_summary
+
+    def run(self) -> None:
+        try:
+            nodes = self._engine.get_eq_nodes(self._game_name, self._peak_summary)
+            self.finished.emit(nodes, self._engine)
+        except Exception as exc:
+            self.error.emit(str(exc), self._engine)
 
 SUPPORTED_MEDIA = (
     "Media files (*.mp4 *.mkv *.avi *.mov *.webm *.mp3 *.wav *.flac *.ogg *.aac);;"
@@ -71,14 +111,19 @@ class MainWindow(QMainWindow):
         self._sample_rate: int = 44100
         self._player: AudioPlayer | None = None
         self._dsp = DSPEngine()
+        self._dsp.bypass = True  # EQ starts inactive; user enables via Bypass button
         self._is_playing = False
         self._bypass = False
         self._loop_start = 0.0
         self._loop_end = 5.0
 
+        self._eq_panel: QWidget | None = None
+        self._ai_worker: _AIWorker | None = None
+
         self._raw_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=8)
         self._filtered_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=8)
 
+        self._active_preset_name: str = ""
         self._presets: dict = {}
         try:
             self._presets = load_presets(ASSETS_DIR)
@@ -99,16 +144,97 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        central = QWidget()
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
+        self._stack = QStackedWidget()
+        self.setCentralWidget(self._stack)
+
+        self._stack.addWidget(self._build_welcome_page())   # index 0
+        self._stack.addWidget(self._build_main_page())      # index 1
+        self._stack.setCurrentIndex(0)
+
+        self.setStatusBar(QStatusBar())
+        self.statusBar().showMessage("Ready — import a media file to begin.")
+
+    def _build_welcome_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.setSpacing(24)
+
+        # Logo
+        logo_path = ASSETS_DIR / "icons" / "logo.svg"
+        if logo_path.exists():
+            logo_label = QLabel()
+            renderer = QSvgRenderer(str(logo_path))
+            pixmap = QPixmap(72, 72)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pixmap)
+            renderer.render(painter)
+            painter.end()
+            logo_label.setPixmap(pixmap)
+            logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(logo_label)
+
+        # App name
+        name_label = QLabel("BYPASS")
+        name_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        name_label.setStyleSheet(
+            "color: #e8eaed; font-size: 36px; font-weight: 700; letter-spacing: 6px;"
+        )
+        layout.addWidget(name_label)
+
+        # Tagline
+        tag_label = QLabel("Tactical FPS Audio Analyzer")
+        tag_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tag_label.setStyleSheet("color: #4b5563; font-size: 13px; letter-spacing: 2px;")
+        layout.addWidget(tag_label)
+
+        layout.addSpacing(16)
+
+        # Import button
+        import_btn = QPushButton("  Import Media…")
+        import_btn.setObjectName("accentBtn")
+        import_btn.setFixedSize(200, 44)
+        import_btn.setToolTip("Open a video or audio file for analysis")
+        import_btn.clicked.connect(self._import_media)
+        import_btn.setStyleSheet(
+            "QPushButton#accentBtn {"
+            "  background: rgba(0,201,255,0.10);"
+            "  border: 1px solid #00c9ff;"
+            "  border-radius: 8px;"
+            "  color: #00c9ff;"
+            "  font-size: 14px;"
+            "  font-weight: 600;"
+            "}"
+            "QPushButton#accentBtn:hover { background: rgba(0,201,255,0.20); }"
+            "QPushButton#accentBtn:pressed { background: rgba(0,201,255,0.05); }"
+        )
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_row.addWidget(import_btn)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        # Hint
+        hint = QLabel("Supports MP4, MKV, AVI, MOV, MP3, WAV, FLAC and more")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setStyleSheet("color: #374151; font-size: 11px;")
+        layout.addWidget(hint)
+
+        return page
+
+    def _build_main_page(self) -> QWidget:
+        page = QWidget()
+        root = QVBoxLayout(page)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(8)
 
-        root.addLayout(self._build_toolbar())
+        root.addLayout(self._build_file_bar())
+        root.addWidget(self._hline())
+        root.addLayout(self._build_tools_bar())
 
         # Main content: spectrum + controls splitter
         tabs = QTabWidget()
+        tabs.tabBar().hide()
 
         analyzer_tab = QWidget()
         analyzer_layout = QHBoxLayout(analyzer_tab)
@@ -164,10 +290,13 @@ class MainWindow(QMainWindow):
         tabs.addTab(analyzer_tab, "Analyzer")
         root.addWidget(tabs, stretch=1)
 
-        self.setStatusBar(QStatusBar())
-        self.statusBar().showMessage("Ready — import a media file to begin.")
+        # Sync toggle button states to initial panel visibility
+        self._eq_toggle_btn.setChecked(True)  # EQ panel starts visible
 
-    def _build_toolbar(self) -> QHBoxLayout:
+        return page
+
+    def _build_file_bar(self) -> QHBoxLayout:
+        """Top bar: identity + import on the left; EQ toggle + export + help on the right."""
         bar = QHBoxLayout()
         bar.setSpacing(8)
 
@@ -175,7 +304,7 @@ class MainWindow(QMainWindow):
         if logo_path.exists():
             logo_label = QLabel()
             renderer = QSvgRenderer(str(logo_path))
-            pixmap = QPixmap(32, 32)
+            pixmap = QPixmap(28, 28)
             pixmap.fill(Qt.GlobalColor.transparent)
             painter = QPainter(pixmap)
             renderer.render(painter)
@@ -185,25 +314,27 @@ class MainWindow(QMainWindow):
             bar.addWidget(logo_label)
             bar.addSpacing(4)
 
-        import_btn = QPushButton("Import Media…")
+        import_btn = QPushButton("  Import Media…")
         import_btn.setObjectName("accentBtn")
+        import_btn.setToolTip("Open a video or audio file for analysis")
         import_btn.clicked.connect(self._import_media)
         bar.addWidget(import_btn)
 
-        bar.addWidget(self._sep())
-
-        bar.addWidget(QLabel("Auto-analyze:"))
-
-        preloaded_btn = QPushButton("Preloaded Profile")
-        preloaded_btn.clicked.connect(self._show_preset_picker)
-        bar.addWidget(preloaded_btn)
-
-        clean_btn = QPushButton("Clean Sample FFT")
-        clean_btn.setToolTip("Analyze the loaded audio to find dominant footstep frequencies")
-        clean_btn.clicked.connect(self._analyze_clean)
-        bar.addWidget(clean_btn)
-
         bar.addStretch()
+
+        # EQ toggle lives here, grouped with export (all "output" actions)
+        self._bypass_btn = QPushButton("EQ: OFF")
+        self._bypass_btn.setCheckable(True)
+        self._bypass_btn.setToolTip("Toggle EQ processing on/off")
+        self._bypass_btn.setStyleSheet(
+            "QPushButton { color: #ff4444; border: 1px solid #ff4444; border-radius: 5px; padding: 5px 12px; }"
+            "QPushButton:hover { background: rgba(255,68,68,0.1); }"
+            "QPushButton:checked { background-color: #1a4a1a; border-color: #22c55e; color: #22c55e; }"
+        )
+        self._bypass_btn.toggled.connect(self._toggle_bypass)
+        bar.addWidget(self._bypass_btn)
+
+        bar.addWidget(self._sep())
 
         apo_btn = QPushButton("Export APO…")
         apo_btn.setToolTip("Export EQ curve to Equalizer APO (.txt)")
@@ -217,30 +348,61 @@ class MainWindow(QMainWindow):
 
         bar.addWidget(self._sep())
 
-        self._filters_toggle_btn = QPushButton("Filters: OFF")
-        self._filters_toggle_btn.setCheckable(True)
-        self._filters_toggle_btn.toggled.connect(self._toggle_filters_panel)
-        bar.addWidget(self._filters_toggle_btn)
-
-        self._eq_toggle_btn = QPushButton("EQ Panel: ON")
-        self._eq_toggle_btn.setCheckable(True)
-        self._eq_toggle_btn.toggled.connect(self._toggle_eq_panel)
-        bar.addWidget(self._eq_toggle_btn)
-
-        self._bypass_btn = QPushButton("Bypass: OFF")
-        self._bypass_btn.setCheckable(True)
-        self._bypass_btn.setStyleSheet(
-            "QPushButton { color: #ff4444; border: 1px solid #ff4444; }"
-            "QPushButton:checked { background-color: #ff4444; color: #ffffff; }"
-        )
-        self._bypass_btn.toggled.connect(self._toggle_bypass)
-        bar.addWidget(self._bypass_btn)
-
         help_btn = QPushButton("?")
-        help_btn.setFixedWidth(36)
+        help_btn.setFixedWidth(32)
         help_btn.setToolTip("Open Help / Manual")
         help_btn.clicked.connect(self._open_help)
         bar.addWidget(help_btn)
+
+        return bar
+
+    def _build_tools_bar(self) -> QHBoxLayout:
+        """Second bar: analysis + filters on the left; AI tools on the right."""
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+
+        # --- Analysis group ---
+        preloaded_btn = QPushButton("Preloaded Profile")
+        preloaded_btn.setToolTip("Load a game preset (CS2, Valorant, Warzone…)")
+        preloaded_btn.clicked.connect(self._show_preset_picker)
+        bar.addWidget(preloaded_btn)
+
+        self._filters_toggle_btn = QPushButton("Filters")
+        self._filters_toggle_btn.setCheckable(True)
+        self._filters_toggle_btn.setToolTip("Show/hide Quick Filters panel")
+        self._filters_toggle_btn.toggled.connect(self._toggle_filters_panel)
+        bar.addWidget(self._filters_toggle_btn)
+
+        clean_btn = QPushButton("Clean Sample FFT")
+        clean_btn.setToolTip("Analyze the loaded audio to find dominant footstep frequencies")
+        clean_btn.clicked.connect(self._analyze_clean)
+        bar.addWidget(clean_btn)
+
+        bar.addWidget(self._sep())
+
+        # --- AI tools ---
+        chat_btn = QPushButton("✦ AI Chat…")
+        chat_btn.setObjectName("aiBtn")
+        chat_btn.setToolTip("Chat with an AI sound engineer to remove specific sounds")
+        chat_btn.clicked.connect(self._open_ai_chat)
+        bar.addWidget(chat_btn)
+
+        ai_btn = QPushButton("✦ AI Tune…")
+        ai_btn.setObjectName("aiBtn")
+        ai_btn.setToolTip(
+            "Hybrid AI Auto-Tune: Python does the FFT math, an LLM reasons over the results.\n"
+            "Choose Ollama (offline), Claude, or Gemini."
+        )
+        ai_btn.clicked.connect(self._analyze_ai)
+        bar.addWidget(ai_btn)
+
+        bar.addStretch()
+
+        self._eq_toggle_btn = QPushButton("EQ Panel")
+        self._eq_toggle_btn.setCheckable(True)
+        self._eq_toggle_btn.setToolTip("Show/hide Parametric EQ panel")
+        self._eq_toggle_btn.toggled.connect(self._toggle_eq_panel)
+        bar.addWidget(self._eq_toggle_btn)
 
         return bar
 
@@ -298,6 +460,13 @@ class MainWindow(QMainWindow):
         sep.setStyleSheet("background: #2a2d35;")
         return sep
 
+    @staticmethod
+    def _hline() -> QWidget:
+        line = QWidget()
+        line.setFixedHeight(1)
+        line.setStyleSheet("background: #1e2128;")
+        return line
+
     # ------------------------------------------------------------------
     # Actions
     # ------------------------------------------------------------------
@@ -320,18 +489,39 @@ class MainWindow(QMainWindow):
         if not path:
             return
         self._stop()
-        self.statusBar().showMessage(f"Loading {Path(path).name}…")
-        try:
-            audio, sr = extract_audio(path)
-        except Exception as e:
-            QMessageBox.critical(self, "Import Error", str(e))
-            self.statusBar().showMessage("Import failed.")
-            return
 
+        filename = Path(path).name
+        self.statusBar().showMessage(f"Loading {filename}…")
+
+        # Progress dialog — indeterminate (min=max=0) because we have no per-step progress
+        progress = QProgressDialog(f"Importing  {filename}…", None, 0, 0, self)
+        progress.setWindowTitle("Importing")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumWidth(360)
+        progress.setCancelButton(None)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        progress.show()
+
+        self._import_path = path
+        self._import_progress = progress
+
+        worker = _ImportWorker(path)
+        worker.finished.connect(self._on_import_done)
+        worker.error.connect(self._on_import_error)
+        # Keep a reference so it isn't GC'd before it finishes
+        self._import_worker = worker
+        worker.start()
+
+    def _on_import_done(self, audio, sr: int) -> None:
+        self._import_progress.close()
+
+        path = self._import_path
         self._file_path = path
         self._audio = audio
         self._sample_rate = sr
         self._play_btn.setEnabled(True)
+        self._stack.setCurrentIndex(1)  # Switch to main UI
 
         dur = len(audio) / sr
         self._loop_end = dur
@@ -344,6 +534,11 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"Loaded: {Path(path).name}  —  {dur:.1f}s  |  {sr} Hz  |  {len(audio):,} samples"
         )
+
+    def _on_import_error(self, message: str) -> None:
+        self._import_progress.close()
+        QMessageBox.critical(self, "Import Error", message)
+        self.statusBar().showMessage("Import failed.")
 
     def _toggle_play(self) -> None:
         if self._is_playing:
@@ -404,16 +599,15 @@ class MainWindow(QMainWindow):
 
     def _toggle_filters_panel(self, checked: bool) -> None:
         self._filters_panel.setVisible(checked)
-        self._filters_toggle_btn.setText("Filters: ON" if checked else "Filters: OFF")
 
     def _toggle_eq_panel(self, checked: bool) -> None:
-        self._eq_panel.setVisible(not checked)
-        self._eq_toggle_btn.setText("EQ Panel: OFF" if checked else "EQ Panel: ON")
+        if self._eq_panel:
+            self._eq_panel.setVisible(checked)
 
     def _toggle_bypass(self, checked: bool) -> None:
         self._bypass = checked
-        self._dsp.bypass = checked
-        self._bypass_btn.setText("Bypass: ON" if checked else "Bypass: OFF")
+        self._dsp.bypass = not checked  # checked = EQ active
+        self._bypass_btn.setText("EQ: ON" if checked else "EQ: OFF")
 
     def _on_filter_change(self) -> None:
         """Called by QuickFiltersPanel after toggling a preset (nodes already added/removed)."""
@@ -455,21 +649,171 @@ class MainWindow(QMainWindow):
         key = list(self._presets.keys())[idx]
         preset = self._presets[key]
 
+        self._active_preset_name = preset.get("name", key)
         self._dsp.nodes = preset_to_nodes(preset)
         self._dsp.reset_state()
         self._eq_controls.refresh()
-        self.statusBar().showMessage(f"Preset loaded: {preset.get('name', key)}")
+        self.statusBar().showMessage(f"Preset loaded: {self._active_preset_name}")
+
+    def _selected_audio(self) -> np.ndarray:
+        """Return the loop-region slice of the audio (or the full array if no selection)."""
+        if self._audio is None:
+            return np.array([], dtype=np.float32)
+        start = int(self._loop_start * self._sample_rate)
+        end = int(self._loop_end * self._sample_rate)
+        sliced = self._audio[start:end]
+        return sliced if len(sliced) > 0 else self._audio
 
     def _analyze_clean(self) -> None:
         if self._audio is None:
             QMessageBox.information(self, "No Media", "Import a media file first.")
             return
-        nodes = analyze_fft_peaks(self._audio, self._sample_rate)
+        audio = self._selected_audio()
+        nodes = analyze_fft_peaks(audio, self._sample_rate)
         self._dsp.nodes = nodes
         self._dsp.reset_state()
         self._eq_controls.refresh()
         freqs = ", ".join(f"{n.freq:.0f} Hz" for n in nodes)
         self.statusBar().showMessage(f"FFT analysis found peaks at: {freqs}")
+
+    def _analyze_ai(self) -> None:
+        if self._audio is None:
+            QMessageBox.information(self, "No Media", "Import a media file first.")
+            return
+
+        if self._ai_worker and self._ai_worker.isRunning():
+            QMessageBox.information(self, "AI Tune", "An AI request is already in progress.")
+            return
+
+        from .ai_tune_dialog import AITuneDialog
+        from core.ai_engine import AIEngine
+
+        dlg = AITuneDialog(self)
+        if dlg.exec() != AITuneDialog.DialogCode.Accepted:
+            return
+
+        if dlg.is_algorithmic():
+            self._analyze_clean()
+            return
+
+        # Derive game name: active preset > filename keyword > generic fallback
+        game_name = self._active_preset_name or "FPS Game"
+        if game_name == "FPS Game" and self._file_path:
+            stem = Path(self._file_path).stem.lower()
+            for known in ("cs2", "valorant", "warzone", "apex", "battlefield"):
+                if known in stem:
+                    game_name = known.upper()
+                    break
+
+        peak_summary = get_fft_peak_summary(self._selected_audio(), self._sample_rate)
+
+        engine = AIEngine(
+            provider=dlg.get_provider(),
+            model=dlg.get_model(),
+            api_key=dlg.get_api_key(),
+            ollama_base_url=dlg.get_ollama_url(),
+        )
+
+        duration = self._loop_end - self._loop_start
+        provider_label = dlg.get_provider().capitalize()
+        self.statusBar().showMessage(
+            f"AI Tune: analysing {duration:.1f}s selection → {provider_label} ({dlg.get_model()})…"
+        )
+
+        self._ai_worker = _AIWorker(engine, game_name, peak_summary)
+        self._ai_worker.finished.connect(self._apply_ai_nodes)
+        self._ai_worker.error.connect(self._on_ai_error)
+        self._ai_worker._peak_summary_for_debug = peak_summary
+        self._ai_worker.start()
+
+    def _apply_ai_nodes(self, nodes: list, engine) -> None:
+        from .ai_debug_dialog import AIDebugDialog
+        from core.ai_engine import get_system_prompt
+
+        peak_summary = getattr(self._ai_worker, "_peak_summary_for_debug", "")
+        parsed_text = "\n".join(
+            f"  {n.filter_type.upper():8s}  {n.freq:.0f} Hz  gain={n.gain_db:+.1f} dB  Q={n.q:.2f}"
+            for n in nodes
+        ) or "  (none)"
+
+        AIDebugDialog(
+            peak_summary=peak_summary,
+            system_prompt=get_system_prompt(),
+            user_prompt=engine.last_user_prompt,
+            raw_response=engine.last_raw_response,
+            parsed_nodes=parsed_text,
+            parent=self,
+        ).show()
+
+        if not nodes:
+            self.statusBar().showMessage("AI Tune: model returned no nodes.")
+            return
+        self._dsp.nodes = nodes
+        self._dsp.reset_state()
+        self._eq_controls.refresh()
+        # Leave button at OFF (EQ inactive) — user presses Bypass: ON to hear it
+        self._bypass = False
+        self._dsp.bypass = True
+        self._bypass_btn.setChecked(False)
+        freqs = ", ".join(f"{n.freq:.0f} Hz" for n in nodes)
+        self.statusBar().showMessage(f"AI Tune ready — press Bypass to enable. Nodes: {freqs}")
+
+    def _on_ai_error(self, msg: str, engine) -> None:
+        from .ai_debug_dialog import AIDebugDialog
+        from core.ai_engine import get_system_prompt
+
+        peak_summary = getattr(self._ai_worker, "_peak_summary_for_debug", "")
+        AIDebugDialog(
+            peak_summary=peak_summary,
+            system_prompt=get_system_prompt(),
+            user_prompt=engine.last_user_prompt,
+            raw_response=engine.last_raw_response or "(no response — error before LLM call)",
+            parsed_nodes="(parse failed)",
+            parent=self,
+        ).show()
+
+        self.statusBar().showMessage(f"AI Tune error: {msg}")
+        QMessageBox.critical(self, "AI Tune Error", msg)
+
+    def _open_ai_chat(self) -> None:
+        if self._audio is None:
+            QMessageBox.information(self, "No Media", "Import a media file first.")
+            return
+
+        from .ai_tune_dialog import AITuneDialog
+        from .ai_chat_dialog import AIChatDialog
+        from core.ai_engine import AIEngine
+
+        dlg = AITuneDialog(self)
+        if dlg.exec() != AITuneDialog.DialogCode.Accepted:
+            return
+        if dlg.is_algorithmic():
+            QMessageBox.information(self, "AI Chat", "Select an AI provider to use the chat.")
+            return
+
+        engine = AIEngine(
+            provider=dlg.get_provider(),
+            model=dlg.get_model(),
+            api_key=dlg.get_api_key(),
+            ollama_base_url=dlg.get_ollama_url(),
+        )
+
+        game_name = self._active_preset_name or "FPS Game"
+        peak_summary = get_fft_peak_summary(self._selected_audio(), self._sample_rate)
+
+        chat = AIChatDialog(engine, peak_summary, game_name, parent=self)
+        chat.apply_nodes.connect(self._apply_chat_nodes)
+        chat.show()
+
+    def _apply_chat_nodes(self, nodes: list) -> None:
+        self._dsp.nodes = nodes
+        self._dsp.reset_state()
+        self._eq_controls.refresh()
+        self._bypass = False
+        self._dsp.bypass = True
+        self._bypass_btn.setChecked(False)
+        freqs = ", ".join(f"{n.freq:.0f} Hz" for n in nodes)
+        self.statusBar().showMessage(f"Chat EQ applied — press Bypass to enable. Nodes: {freqs}")
 
     def _export_apo(self) -> None:
         if not self._dsp.nodes:
@@ -550,6 +894,13 @@ class MainWindow(QMainWindow):
                 font-weight: 600;
             }
             QPushButton#accentBtn:hover { background: rgba(0, 201, 255, 0.22); }
+            QPushButton#aiBtn {
+                background: rgba(168, 85, 247, 0.12);
+                border-color: #a855f7;
+                color: #a855f7;
+                font-weight: 600;
+            }
+            QPushButton#aiBtn:hover { background: rgba(168, 85, 247, 0.22); }
             QPushButton:checked { border-color: #f59e0b; color: #f59e0b; }
             QSlider::groove:horizontal {
                 height: 4px; background: #2a2d35; border-radius: 2px;
